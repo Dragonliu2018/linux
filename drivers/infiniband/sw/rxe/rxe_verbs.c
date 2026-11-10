@@ -1149,20 +1149,29 @@ err_out:
 
 static int rxe_poll_cq(struct ib_cq *ibcq, int num_entries, struct ib_wc *wc)
 {
-	int i;
 	struct rxe_cq *cq = to_rcq(ibcq);
+	struct rxe_queue *q = cq->queue;
 	struct rxe_cqe *cqe;
 	unsigned long flags;
+	u32 consumer;
+	u32 producer;
+	int i;
 
 	spin_lock_irqsave(&cq->cq_lock, flags);
+	consumer = queue_get_consumer(q, QUEUE_TYPE_TO_ULP);
+	producer = queue_get_producer(q, QUEUE_TYPE_TO_ULP);
+
 	for (i = 0; i < num_entries; i++) {
-		cqe = queue_head(cq->queue, QUEUE_TYPE_TO_ULP);
-		if (!cqe)
+		if (consumer == producer)
 			break;	/* queue empty */
 
+		cqe = queue_addr_from_index(q, consumer);
 		memcpy(wc++, &cqe->ibwc, sizeof(*wc));
-		queue_advance_consumer(cq->queue, QUEUE_TYPE_TO_ULP);
+		consumer = queue_next_index(q, consumer);
 	}
+
+	if (i)
+		queue_advance_consumer_by(q, QUEUE_TYPE_TO_ULP, i);
 	spin_unlock_irqrestore(&cq->cq_lock, flags);
 
 	return i;

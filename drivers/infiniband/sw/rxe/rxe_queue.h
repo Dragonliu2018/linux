@@ -212,15 +212,16 @@ static inline void queue_advance_producer(struct rxe_queue *q,
 	}
 }
 
-static inline void queue_advance_consumer(struct rxe_queue *q,
-					  enum queue_type type)
+static inline void queue_advance_consumer_by(struct rxe_queue *q,
+					     enum queue_type type,
+					     unsigned int count)
 {
 	u32 cons;
 
 	switch (type) {
 	case QUEUE_TYPE_FROM_CLIENT:
 		/* used by rxe which owns the index */
-		cons = (q->index + 1) & q->index_mask;
+		cons = (q->index + count) & q->index_mask;
 		q->index = cons;
 		/* release so client can read it safely */
 		smp_store_release(&q->buf->consumer_index, cons);
@@ -240,11 +241,17 @@ static inline void queue_advance_consumer(struct rxe_queue *q,
 	case QUEUE_TYPE_TO_ULP:
 		/* used by ulp which owns the index */
 		cons = q->buf->consumer_index;
-		cons = (cons + 1) & q->index_mask;
+		cons = (cons + count) & q->index_mask;
 		/* release so rxe can read it safely */
 		smp_store_release(&q->buf->consumer_index, cons);
 		break;
 	}
+}
+
+static inline void queue_advance_consumer(struct rxe_queue *q,
+					  enum queue_type type)
+{
+	queue_advance_consumer_by(q, type, 1);
 }
 
 static inline void *queue_producer_addr(struct rxe_queue *q,
