@@ -4390,13 +4390,13 @@ rb_wakeups(struct trace_buffer *buffer, struct ring_buffer_per_cpu *cpu_buffer)
 		rb_irq_work_queue(&cpu_buffer->irq_work);
 	}
 
+	if (!cpu_buffer->irq_work.full_waiters_pending)
+		return;
+
 	if (cpu_buffer->last_pages_touch == local_read(&cpu_buffer->pages_touched))
 		return;
 
 	if (cpu_buffer->reader_page == cpu_buffer->commit_page)
-		return;
-
-	if (!cpu_buffer->irq_work.full_waiters_pending)
 		return;
 
 	cpu_buffer->last_pages_touch = local_read(&cpu_buffer->pages_touched);
