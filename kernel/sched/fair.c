@@ -3835,6 +3835,7 @@ static void task_numa_placement(struct task_struct *p)
 	unsigned long fault_types[2] = { 0, 0 };
 	unsigned long total_faults;
 	u64 runtime, period;
+	long runtime_weight;
 	spinlock_t *group_lock = NULL;
 	long __maybe_unused new_fp;
 	struct numa_group *ng;
@@ -3853,6 +3854,7 @@ static void task_numa_placement(struct task_struct *p)
 	total_faults = p->numa_faults_locality[0] +
 		       p->numa_faults_locality[1];
 	runtime = numa_get_avg_runtime(p, &period);
+	runtime_weight = div64_u64(runtime << 16, period + 1);
 
 	/* If the task is part of a group prevent parallel updates to group stats */
 	ng = deref_curr_numa_group(p);
@@ -3888,8 +3890,7 @@ static void task_numa_placement(struct task_struct *p)
 			 * little over-all impact on throughput, and thus their
 			 * faults are less important.
 			 */
-			f_weight = div64_u64(runtime << 16, period + 1);
-			f_weight = (f_weight * p->numa_faults[cpubuf_idx]) /
+			f_weight = (runtime_weight * p->numa_faults[cpubuf_idx]) /
 				   (total_faults + 1);
 			f_diff = f_weight - p->numa_faults[cpu_idx] / 2;
 			p->numa_faults[cpubuf_idx] = 0;
