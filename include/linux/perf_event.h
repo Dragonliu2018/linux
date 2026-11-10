@@ -1479,6 +1479,10 @@ extern void perf_prepare_header(struct perf_event_header *header,
 				struct perf_sample_data *data,
 				struct perf_event *event,
 				struct pt_regs *regs);
+void perf_prepare_sample_header(struct perf_event_header *header,
+				struct perf_sample_data *data,
+				struct perf_event *event,
+				struct pt_regs *regs);
 
 extern int perf_event_overflow(struct perf_event *event,
 				 struct perf_sample_data *data,

@@ -7819,22 +7819,32 @@ void perf_unregister_guest_info_callbacks(struct perf_guest_info_callbacks *cbs)
 EXPORT_SYMBOL_GPL(perf_unregister_guest_info_callbacks);
 #endif
 
-static bool should_sample_guest(struct perf_event *event)
+static unsigned int perf_sample_guest_state(struct perf_event *event)
 {
-	return !event->attr.exclude_guest && perf_guest_state();
+	if (event->attr.exclude_guest)
+		return 0;
+
+	return perf_guest_state();
 }
 
-unsigned long perf_misc_flags(struct perf_event *event,
-			      struct pt_regs *regs)
+static unsigned long __perf_misc_flags(struct perf_event *event,
+				       struct pt_regs *regs,
+				       unsigned int guest_state)
 {
-	if (should_sample_guest(event))
+	if (guest_state)
 		return perf_arch_guest_misc_flags(regs);
 
 	return perf_arch_misc_flags(regs);
 }
 
-unsigned long perf_instruction_pointer(struct perf_event *event,
-				       struct pt_regs *regs)
+unsigned long perf_misc_flags(struct perf_event *event, struct pt_regs *regs)
+{
+	return __perf_misc_flags(event, regs, perf_sample_guest_state(event));
+}
+
+static unsigned long __perf_instruction_pointer(struct perf_event *event,
+						struct pt_regs *regs,
+						unsigned int guest_state)
 {
 	/*
 	 * Hardware skid can lead to a scenario where a PMI is
@@ -7842,14 +7852,21 @@ unsigned long perf_instruction_pointer(struct perf_event *event,
 	 * In that case, user-space sampling must not expose kernel
 	 * register state.
 	 */
-	if (should_sample_guest(event)) {
+	if (guest_state) {
 		return event->attr.exclude_kernel &&
-		       !(perf_guest_state() & PERF_GUEST_USER) ?
+		       !(guest_state & PERF_GUEST_USER) ?
 			0 : perf_guest_get_ip();
 	}
 
 	return event->attr.exclude_kernel && !user_mode(regs) ?
 		0 : perf_arch_instruction_pointer(regs);
+}
+
+unsigned long perf_instruction_pointer(struct perf_event *event,
+				       struct pt_regs *regs)
+{
+	return __perf_instruction_pointer(event, regs,
+					  perf_sample_guest_state(event));
 }
 
 u64 __weak perf_reg_value(struct pt_regs *regs, int idx)
@@ -8782,9 +8799,10 @@ u64 perf_update_xregs_size(struct perf_event *event, bool intr)
 	return size;
 }
 
-void perf_prepare_sample(struct perf_sample_data *data,
-			 struct perf_event *event,
-			 struct pt_regs *regs)
+static void __perf_prepare_sample(struct perf_sample_data *data,
+				  struct perf_event *event,
+				  struct pt_regs *regs,
+				  int guest_state)
 {
 	u64 sample_type = event->attr.sample_type;
 	u64 filtered_sample_type;
@@ -8811,7 +8829,10 @@ void perf_prepare_sample(struct perf_sample_data *data,
 	__perf_event_header__init_id(data, event, filtered_sample_type);
 
 	if (filtered_sample_type & PERF_SAMPLE_IP) {
-		data->ip = perf_instruction_pointer(event, regs);
+		if (guest_state >= 0)
+			data->ip = __perf_instruction_pointer(event, regs, guest_state);
+		else
+			data->ip = perf_instruction_pointer(event, regs);
 		data->sample_flags |= PERF_SAMPLE_IP;
 	}
 
@@ -8978,14 +8999,25 @@ void perf_prepare_sample(struct perf_sample_data *data,
 	}
 }
 
-void perf_prepare_header(struct perf_event_header *header,
-			 struct perf_sample_data *data,
+void perf_prepare_sample(struct perf_sample_data *data,
 			 struct perf_event *event,
 			 struct pt_regs *regs)
 {
+	__perf_prepare_sample(data, event, regs, -1);
+}
+
+static void __perf_prepare_header(struct perf_event_header *header,
+				  struct perf_sample_data *data,
+				  struct perf_event *event,
+				  struct pt_regs *regs,
+				  int guest_state)
+{
 	header->type = PERF_RECORD_SAMPLE;
 	header->size = perf_sample_data_size(data, event);
-	header->misc = perf_misc_flags(event, regs);
+	if (guest_state >= 0)
+		header->misc = __perf_misc_flags(event, regs, guest_state);
+	else
+		header->misc = perf_misc_flags(event, regs);
 
 	/*
 	 * If you're adding more sample types here, you likely need to do
@@ -8996,6 +9028,25 @@ void perf_prepare_header(struct perf_event_header *header,
 	 * do here next.
 	 */
 	WARN_ON_ONCE(header->size & 7);
+}
+
+void perf_prepare_header(struct perf_event_header *header,
+			 struct perf_sample_data *data,
+			 struct perf_event *event,
+			 struct pt_regs *regs)
+{
+	__perf_prepare_header(header, data, event, regs, -1);
+}
+
+void perf_prepare_sample_header(struct perf_event_header *header,
+				struct perf_sample_data *data,
+				struct perf_event *event,
+				struct pt_regs *regs)
+{
+	unsigned int guest_state = perf_sample_guest_state(event);
+
+	__perf_prepare_sample(data, event, regs, guest_state);
+	__perf_prepare_header(header, data, event, regs, guest_state);
 }
 
 static void __perf_event_aux_pause(struct perf_event *event, bool pause)
@@ -9057,8 +9108,7 @@ __perf_event_output(struct perf_event *event,
 	/* protect the callchain buffers */
 	rcu_read_lock();
 
-	perf_prepare_sample(data, event, regs);
-	perf_prepare_header(&header, data, event, regs);
+	perf_prepare_sample_header(&header, data, event, regs);
 
 	err = output_begin(&handle, data, event, header.size);
 	if (err)
