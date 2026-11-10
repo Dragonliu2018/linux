@@ -31,6 +31,12 @@
 /* Bits 3:0 of PC_BASE_ADDRESS hold the mode selection bit and reserved bits */
 #define ROCKET_REGCMD_ALIGN	16
 
+static_assert(sizeof(struct rocket_task) == sizeof(struct drm_rocket_task));
+static_assert(offsetof(struct rocket_task, regcmd) ==
+	      offsetof(struct drm_rocket_task, regcmd));
+static_assert(offsetof(struct rocket_task, regcmd_count) ==
+	      offsetof(struct drm_rocket_task, regcmd_count));
+
 static struct rocket_job *
 to_rocket_job(struct drm_sched_job *sched_job)
 {
@@ -88,39 +94,50 @@ rocket_copy_tasks(struct drm_device *dev,
 		return -ENOMEM;
 	}
 
-	for (unsigned int i = 0; i < rjob->task_count; i++) {
-		struct drm_rocket_task task = {0};
-
-		if (copy_from_user(&task,
-				   u64_to_user_ptr(job->tasks) + i * job->task_struct_size,
-				   sizeof(task))) {
+	if (job->task_struct_size == sizeof(*rjob->tasks)) {
+		if (copy_from_user(rjob->tasks, u64_to_user_ptr(job->tasks),
+				   job->task_count * sizeof(*rjob->tasks))) {
 			drm_dbg(dev, "Failed to copy incoming tasks\n");
 			ret = -EFAULT;
 			goto fail;
 		}
+	} else {
+		for (unsigned int i = 0; i < rjob->task_count; i++) {
+			struct drm_rocket_task task = {0};
 
-		if (task.regcmd_count == 0) {
+			if (copy_from_user(&task,
+					   u64_to_user_ptr(job->tasks) + i * job->task_struct_size,
+					   sizeof(task))) {
+				drm_dbg(dev, "Failed to copy incoming tasks\n");
+				ret = -EFAULT;
+				goto fail;
+			}
+
+			rjob->tasks[i].regcmd = task.regcmd;
+			rjob->tasks[i].regcmd_count = task.regcmd_count;
+		}
+	}
+
+	for (unsigned int i = 0; i < rjob->task_count; i++) {
+		if (rjob->tasks[i].regcmd_count == 0) {
 			drm_dbg(dev, "regcmd_count field in drm_rocket_task should be > 0.\n");
 			ret = -EINVAL;
 			goto fail;
 		}
 
-		if (task.regcmd_count > ROCKET_MAX_REGCMDS) {
+		if (rjob->tasks[i].regcmd_count > ROCKET_MAX_REGCMDS) {
 			drm_dbg(dev, "regcmd_count field in drm_rocket_task should be <= %u.\n",
 				ROCKET_MAX_REGCMDS);
 			ret = -EINVAL;
 			goto fail;
 		}
 
-		if (!IS_ALIGNED(task.regcmd, ROCKET_REGCMD_ALIGN)) {
+		if (!IS_ALIGNED(rjob->tasks[i].regcmd, ROCKET_REGCMD_ALIGN)) {
 			drm_dbg(dev, "regcmd field in drm_rocket_task should be aligned to %u bytes.\n",
 				ROCKET_REGCMD_ALIGN);
 			ret = -EINVAL;
 			goto fail;
 		}
-
-		rjob->tasks[i].regcmd = task.regcmd;
-		rjob->tasks[i].regcmd_count = task.regcmd_count;
 	}
 
 	return 0;
@@ -175,7 +192,7 @@ static void rocket_job_hw_submit(struct rocket_core *core, struct rocket_job *jo
 
 	rocket_pc_writel(core, OPERATION_ENABLE, PC_OPERATION_ENABLE_OP_EN(1));
 
-	dev_dbg(core->dev, "Submitted regcmd at 0x%llx to core %d", task->regcmd, core->index);
+	dev_dbg(core->dev, "Submitted regcmd at 0x%x to core %d", task->regcmd, core->index);
 }
 
 static int rocket_acquire_object_fences(struct drm_gem_object **bos,
@@ -651,16 +668,25 @@ int rocket_ioctl_submit(struct drm_device *dev, void *data, struct drm_file *fil
 		return -ENOMEM;
 	}
 
-	for (i = 0; i < args->job_count; i++) {
-		if (copy_from_user(&jobs[i],
-				   u64_to_user_ptr(args->jobs) + i * args->job_struct_size,
-				   sizeof(*jobs))) {
+	if (args->job_struct_size == sizeof(*jobs)) {
+		if (copy_from_user(jobs, u64_to_user_ptr(args->jobs),
+				   args->job_count * sizeof(*jobs))) {
 			ret = -EFAULT;
 			drm_dbg(dev, "Failed to copy incoming job array\n");
 			goto exit;
 		}
+	} else {
+		for (i = 0; i < args->job_count; i++) {
+			if (copy_from_user(&jobs[i],
+					   u64_to_user_ptr(args->jobs) +
+					   i * args->job_struct_size,
+					   sizeof(*jobs))) {
+				ret = -EFAULT;
+				drm_dbg(dev, "Failed to copy incoming job array\n");
+				goto exit;
+			}
+		}
 	}
-
 
 	for (i = 0; i < args->job_count; i++)
 		rocket_ioctl_submit_job(dev, file, &jobs[i]);

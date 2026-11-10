@@ -11,7 +11,7 @@
 #include "rocket_drv.h"
 
 struct rocket_task {
-	u64 regcmd;
+	u32 regcmd;
 	u32 regcmd_count;
 };
 
