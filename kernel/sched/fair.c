@@ -2425,16 +2425,6 @@ struct numa_group {
 	unsigned long faults[];
 };
 
-/*
- * For functions that can be called in multiple contexts that permit reading
- * ->numa_group (see struct task_struct for locking rules).
- */
-static struct numa_group *deref_task_numa_group(struct task_struct *p)
-{
-	return rcu_dereference_check(p->numa_group, p == current ||
-		(lockdep_is_held(__rq_lockp(task_rq(p))) && !READ_ONCE(p->on_cpu)));
-}
-
 static struct numa_group *deref_curr_numa_group(struct task_struct *p)
 {
 	return rcu_dereference_protected(p->numa_group, p == current);
@@ -2582,15 +2572,10 @@ static inline unsigned long task_faults(struct task_struct *p, int nid)
 		p->numa_faults[task_faults_idx(NUMA_MEM, nid, 1)];
 }
 
-static inline unsigned long group_faults(struct task_struct *p, int nid)
+static inline unsigned long group_faults_mem(struct numa_group *group, int nid)
 {
-	struct numa_group *ng = deref_task_numa_group(p);
-
-	if (!ng)
-		return 0;
-
-	return ng->faults[task_faults_idx(NUMA_MEM, nid, 0)] +
-		ng->faults[task_faults_idx(NUMA_MEM, nid, 1)];
+	return group->faults[task_faults_idx(NUMA_MEM, nid, 0)] +
+		group->faults[task_faults_idx(NUMA_MEM, nid, 1)];
 }
 
 static inline unsigned long group_faults_cpu(struct numa_group *group, int nid)
@@ -2636,8 +2621,9 @@ static bool numa_is_active_node(int nid, struct numa_group *ng)
 }
 
 /* Handle placement on systems where not all nodes are directly connected. */
-static unsigned long score_nearby_nodes(struct task_struct *p, int nid,
-					int lim_dist, bool task)
+static unsigned long score_nearby_nodes(struct task_struct *p,
+					struct numa_group *ng, int nid,
+					int lim_dist)
 {
 	unsigned long score = 0;
 	int node, max_dist;
@@ -2677,10 +2663,10 @@ static unsigned long score_nearby_nodes(struct task_struct *p, int nid,
 			continue;
 
 		/* Add up the faults from nearby nodes. */
-		if (task)
-			faults = task_faults(p, node);
+		if (ng)
+			faults = group_faults_mem(ng, node);
 		else
-			faults = group_faults(p, node);
+			faults = task_faults(p, node);
 
 		/*
 		 * On systems with a glueless mesh NUMA topology, there are
@@ -2721,15 +2707,15 @@ static inline unsigned long task_weight(struct task_struct *p, int nid,
 		return 0;
 
 	faults = task_faults(p, nid);
-	faults += score_nearby_nodes(p, nid, dist, true);
+	faults += score_nearby_nodes(p, NULL, nid, dist);
 
 	return 1000 * faults / total_faults;
 }
 
-static inline unsigned long group_weight(struct task_struct *p, int nid,
+static inline unsigned long group_weight(struct task_struct *p,
+					 struct numa_group *ng, int nid,
 					 int dist)
 {
-	struct numa_group *ng = deref_task_numa_group(p);
 	unsigned long faults, total_faults;
 
 	if (!ng)
@@ -2740,8 +2726,8 @@ static inline unsigned long group_weight(struct task_struct *p, int nid,
 	if (!total_faults)
 		return 0;
 
-	faults = group_faults(p, nid);
-	faults += score_nearby_nodes(p, nid, dist, false);
+	faults = group_faults_mem(ng, nid);
+	faults += score_nearby_nodes(p, ng, nid, dist);
 
 	return 1000 * faults / total_faults;
 }
@@ -2863,7 +2849,8 @@ static void numa_promotion_adjust_threshold(struct pglist_data *pgdat,
 bool should_numa_migrate_memory(struct task_struct *p, struct folio *folio,
 				int src_nid, int dst_cpu)
 {
-	struct numa_group *ng = deref_curr_numa_group(p);
+	unsigned long src_cpu_faults, dst_cpu_faults;
+	struct numa_group *ng;
 	int dst_nid = cpu_to_node(dst_cpu);
 	int last_cpupid, this_cpupid;
 
@@ -2946,15 +2933,17 @@ bool should_numa_migrate_memory(struct task_struct *p, struct folio *folio,
 		return true;
 
 	/* A shared fault, but p->numa_group has not been set up yet. */
+	ng = deref_curr_numa_group(p);
 	if (!ng)
 		return true;
+	dst_cpu_faults = group_faults_cpu(ng, dst_nid);
+	src_cpu_faults = group_faults_cpu(ng, src_nid);
 
 	/*
 	 * Destination node is much more heavily used than the source
 	 * node? Allow migration.
 	 */
-	if (group_faults_cpu(ng, dst_nid) > group_faults_cpu(ng, src_nid) *
-					ACTIVE_NODE_FRACTION)
+	if (dst_cpu_faults > src_cpu_faults * ACTIVE_NODE_FRACTION)
 		return true;
 
 	/*
@@ -2965,8 +2954,8 @@ bool should_numa_migrate_memory(struct task_struct *p, struct folio *folio,
 	 * --------------- * - > ---------------
 	 * faults_mem(dst)   4   faults_mem(src)
 	 */
-	return group_faults_cpu(ng, dst_nid) * group_faults(p, src_nid) * 3 >
-	       group_faults_cpu(ng, src_nid) * group_faults(p, dst_nid) * 4;
+	return dst_cpu_faults * group_faults_mem(ng, src_nid) * 3 >
+	       src_cpu_faults * group_faults_mem(ng, dst_nid) * 4;
 }
 
 /*
@@ -3276,8 +3265,8 @@ static bool task_numa_compare(struct task_numa_env *env,
 		 * (not part of a group), use the task weight instead.
 		 */
 		if (cur_ng && p_ng)
-			imp += group_weight(cur, env->src_nid, dist) -
-			       group_weight(cur, env->dst_nid, dist);
+			imp += group_weight(cur, cur_ng, env->src_nid, dist) -
+			       group_weight(cur, cur_ng, env->dst_nid, dist);
 		else
 			imp += task_weight(cur, env->src_nid, dist) -
 			       task_weight(cur, env->dst_nid, dist);
@@ -3482,12 +3471,13 @@ static int task_numa_migrate(struct task_struct *p)
 	}
 
 	env.dst_nid = p->numa_preferred_nid;
+	ng = deref_curr_numa_group(p);
 	dist = env.dist = node_distance(env.src_nid, env.dst_nid);
 	taskweight = task_weight(p, env.src_nid, dist);
-	groupweight = group_weight(p, env.src_nid, dist);
+	groupweight = group_weight(p, ng, env.src_nid, dist);
 	update_numa_stats(&env, &env.src_stats, env.src_nid, false);
 	taskimp = task_weight(p, env.dst_nid, dist) - taskweight;
-	groupimp = group_weight(p, env.dst_nid, dist) - groupweight;
+	groupimp = group_weight(p, ng, env.dst_nid, dist) - groupweight;
 	update_numa_stats(&env, &env.dst_stats, env.dst_nid, true);
 
 	/* Try to find a spot on the preferred nid. */
@@ -3500,7 +3490,6 @@ static int task_numa_migrate(struct task_struct *p)
 	 *   multiple NUMA nodes; in order to better consolidate the group,
 	 *   we need to check other locations.
 	 */
-	ng = deref_curr_numa_group(p);
 	if (env.best_cpu == -1 || (ng && ng->active_nodes > 1)) {
 		for_each_node_state(nid, N_CPU) {
 			if (nid == env.src_nid || nid == p->numa_preferred_nid)
@@ -3510,12 +3499,12 @@ static int task_numa_migrate(struct task_struct *p)
 			if (sched_numa_topology_type == NUMA_BACKPLANE &&
 						dist != env.dist) {
 				taskweight = task_weight(p, env.src_nid, dist);
-				groupweight = group_weight(p, env.src_nid, dist);
+				groupweight = group_weight(p, ng, env.src_nid, dist);
 			}
 
 			/* Only consider nodes where both task and groups benefit */
 			taskimp = task_weight(p, nid, dist) - taskweight;
-			groupimp = group_weight(p, nid, dist) - groupweight;
+			groupimp = group_weight(p, ng, nid, dist) - groupweight;
 			if (taskimp < 0 && groupimp < 0)
 				continue;
 
@@ -3743,7 +3732,8 @@ static u64 numa_get_avg_runtime(struct task_struct *p, u64 *period)
  * be done in a way that produces consistent results with group_weight,
  * otherwise workloads might not converge.
  */
-static int preferred_group_nid(struct task_struct *p, int nid)
+static int preferred_group_nid(struct task_struct *p, struct numa_group *ng,
+			       int nid)
 {
 	nodemask_t nodes;
 	int dist;
@@ -3764,7 +3754,7 @@ static int preferred_group_nid(struct task_struct *p, int nid)
 		dist = sched_max_numa_distance;
 
 		for_each_node_state(node, N_CPU) {
-			score = group_weight(p, node, dist);
+			score = group_weight(p, ng, node, dist);
 			if (score > max_score) {
 				max_score = score;
 				max_node = node;
@@ -3800,7 +3790,7 @@ static int preferred_group_nid(struct task_struct *p, int nid)
 			/* Sum group's NUMA faults; includes a==b case. */
 			for_each_node_mask(b, nodes) {
 				if (node_distance(a, b) < dist) {
-					faults += group_faults(p, b);
+					faults += group_faults_mem(ng, b);
 					node_set(b, this_group);
 					node_clear(b, nodes);
 				}
@@ -3960,7 +3950,7 @@ static void task_numa_placement(struct task_struct *p)
 	if (ng) {
 		numa_group_count_active_nodes(ng);
 		spin_unlock_irq(group_lock);
-		max_nid = preferred_group_nid(p, max_nid);
+		max_nid = preferred_group_nid(p, ng, max_nid);
 	}
 
 	if (max_faults) {
@@ -10732,8 +10722,8 @@ static long migrate_degrades_locality(struct task_struct *p, struct lb_env *env)
 
 	dist = node_distance(src_nid, dst_nid);
 	if (numa_group) {
-		src_weight = group_weight(p, src_nid, dist);
-		dst_weight = group_weight(p, dst_nid, dist);
+		src_weight = group_weight(p, numa_group, src_nid, dist);
+		dst_weight = group_weight(p, numa_group, dst_nid, dist);
 	} else {
 		src_weight = task_weight(p, src_nid, dist);
 		dst_weight = task_weight(p, dst_nid, dist);
