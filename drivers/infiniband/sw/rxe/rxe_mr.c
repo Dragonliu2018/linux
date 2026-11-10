@@ -4,6 +4,7 @@
  * Copyright (c) 2015 System Fabric Works, Inc. All rights reserved.
  */
 
+#include <linux/hash.h>
 #include <linux/libnvdimm.h>
 
 #include "rxe.h"
@@ -559,14 +560,41 @@ int rxe_flush_pmem_iova(struct rxe_mr *mr, u64 start, unsigned int length)
 	return err;
 }
 
-/* Guarantee atomicity of atomic operations at the machine level. */
-DEFINE_SPINLOCK(atomic_ops_lock);
+/*
+ * Guarantee atomicity of atomic operations at the machine level. Hash the
+ * target address so operations on unrelated locations do not contend on one
+ * global lock. Keep each lock in a separate cacheline to avoid replacing lock
+ * contention with false sharing.
+ */
+#define RXE_ATOMIC_LOCKS_BITS 6
+#define RXE_ATOMIC_LOCKS BIT(RXE_ATOMIC_LOCKS_BITS)
+
+struct rxe_atomic_lock {
+	/* Serializes operations that hash to this bucket. */
+	spinlock_t lock;
+} ____cacheline_aligned_in_smp;
+
+static struct rxe_atomic_lock atomic_ops_locks[RXE_ATOMIC_LOCKS] = {
+	[0 ... RXE_ATOMIC_LOCKS - 1] = {
+		.lock = __SPIN_LOCK_UNLOCKED(atomic_ops_locks),
+	},
+};
+
+static spinlock_t *rxe_atomic_lock(struct page *page,
+				   unsigned int page_offset)
+{
+	unsigned long key = ((unsigned long)page >> 3) ^ (page_offset >> 3);
+
+	return &atomic_ops_locks[hash_long(key, RXE_ATOMIC_LOCKS_BITS)].lock;
+}
 
 enum resp_states rxe_mr_do_atomic_op(struct rxe_mr *mr, u64 iova, int opcode,
 				     u64 compare, u64 swap_add, u64 *orig_val)
 {
 	unsigned int page_offset;
 	struct page *page;
+	/* Serializes atomics targeting this location. */
+	spinlock_t *lock;
 	u64 value;
 	u64 *va;
 
@@ -604,8 +632,9 @@ enum resp_states rxe_mr_do_atomic_op(struct rxe_mr *mr, u64 iova, int opcode,
 	}
 
 	va = kmap_local_page(page);
+	lock = rxe_atomic_lock(page, page_offset);
 
-	spin_lock_bh(&atomic_ops_lock);
+	spin_lock_bh(lock);
 	value = *orig_val = va[page_offset >> 3];
 
 	if (opcode == IB_OPCODE_RC_COMPARE_SWAP) {
@@ -615,7 +644,7 @@ enum resp_states rxe_mr_do_atomic_op(struct rxe_mr *mr, u64 iova, int opcode,
 		value += swap_add;
 		va[page_offset >> 3] = value;
 	}
-	spin_unlock_bh(&atomic_ops_lock);
+	spin_unlock_bh(lock);
 
 	kunmap_local(va);
 
