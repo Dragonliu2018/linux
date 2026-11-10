@@ -473,6 +473,7 @@ static struct qaic_device *create_qdev(struct pci_dev *pdev,
 		qdev->dbc[i].qdev = qdev;
 		qdev->dbc[i].id = i;
 		INIT_LIST_HEAD(&qdev->dbc[i].xfer_list);
+		hash_init(qdev->dbc[i].xfer_hash);
 		ret = qaicm_srcu_init(drm, &qdev->dbc[i].ch_lock);
 		if (ret)
 			return NULL;

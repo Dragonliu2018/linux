@@ -6,6 +6,7 @@
 #ifndef _QAIC_H_
 #define _QAIC_H_
 
+#include <linux/hashtable.h>
 #include <linux/interrupt.h>
 #include <linux/kref.h>
 #include <linux/mhi.h>
@@ -118,6 +119,8 @@ struct dma_bridge_chan {
 	struct mutex		req_lock;
 	/* Head of list where each node is a memory handle queued in request queue */
 	struct list_head	xfer_list;
+	/* Hash of queued memory handles, indexed by request ID */
+	DECLARE_HASHTABLE(xfer_hash, 8);
 	/* Synchronizes DBC readers during cleanup */
 	struct srcu_struct	ch_lock;
 	/*
@@ -261,6 +264,8 @@ struct qaic_bo {
 	 * This link list contain BO's that are queued for DMA transfer.
 	 */
 	struct list_head	xfer_list;
+	/* Node in dbc->xfer_hash */
+	struct hlist_node	xfer_hash;
 	/*
 	 * Node in linked list where head is dbc->bo_lists.
 	 * This link list contain BO's that are associated with the DBC it is

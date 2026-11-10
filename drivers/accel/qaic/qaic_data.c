@@ -148,6 +148,32 @@ static inline bool bo_queued(struct qaic_bo *bo)
 	return !list_empty(&bo->xfer_list);
 }
 
+static int alloc_req_id(struct dma_bridge_chan *dbc, u16 *req_id)
+{
+	struct qaic_bo *bo;
+	u32 i;
+
+	lockdep_assert_held(&dbc->xfer_lock);
+
+	for (i = 0; i < BIT(16); i++) {
+		u16 id = dbc->next_req_id++;
+		bool in_use = false;
+
+		hash_for_each_possible(dbc->xfer_hash, bo, xfer_hash, id) {
+			if (bo->req_id == id) {
+				in_use = true;
+				break;
+			}
+		}
+		if (!in_use) {
+			*req_id = id;
+			return 0;
+		}
+	}
+
+	return -ENOSPC;
+}
+
 inline int get_dbc_req_elem_size(void)
 {
 	return sizeof(struct dbc_req);
@@ -1268,7 +1294,11 @@ static int send_bo_list_to_device(struct qaic_device *qdev, struct drm_file *fil
 			goto unlock_bo;
 		}
 
-		bo->req_id = dbc->next_req_id++;
+		ret = alloc_req_id(dbc, &bo->req_id);
+		if (ret) {
+			spin_unlock_irqrestore(&dbc->xfer_lock, flags);
+			goto unlock_bo;
+		}
 
 		list_for_each_entry(slice, &bo->slices, slice) {
 			for (j = 0; j < slice->nents; j++)
@@ -1291,6 +1321,7 @@ static int send_bo_list_to_device(struct qaic_device *qdev, struct drm_file *fil
 		}
 		reinit_completion(&bo->xfer_done);
 		list_add_tail(&bo->xfer_list, &dbc->xfer_list);
+		hash_add(dbc->xfer_hash, &bo->xfer_hash, bo->req_id);
 		spin_unlock_irqrestore(&dbc->xfer_lock, flags);
 		dma_sync_sgtable_for_device(&qdev->pdev->dev, bo->sgt, bo->dir);
 		mutex_unlock(&bo->lock);
@@ -1307,6 +1338,7 @@ failed_to_send_bo:
 		spin_lock_irqsave(&dbc->xfer_lock, flags);
 		bo = list_last_entry(&dbc->xfer_list, struct qaic_bo, xfer_list);
 		obj = &bo->base;
+		hash_del(&bo->xfer_hash);
 		list_del_init(&bo->xfer_list);
 		spin_unlock_irqrestore(&dbc->xfer_lock, flags);
 		dma_sync_sgtable_for_cpu(&qdev->pdev->dev, bo->sgt, bo->dir);
@@ -1595,7 +1627,7 @@ irqreturn_t dbc_irq_threaded_fn(int irq, void *data)
 	int event_count = NUM_EVENTS;
 	int delay_count = NUM_DELAYS;
 	struct qaic_device *qdev;
-	struct qaic_bo *bo, *i;
+	struct qaic_bo *bo;
 	struct dbc_rsp *rsp;
 	unsigned long flags;
 	int rcu_id;
@@ -1655,7 +1687,7 @@ read_fifo:
 		 * interrupts as slices. So until it receives interrupts for
 		 * all the slices we cannot mark that buffer complete.
 		 */
-		list_for_each_entry_safe(bo, i, &dbc->xfer_list, xfer_list) {
+		hash_for_each_possible(dbc->xfer_hash, bo, xfer_hash, req_id) {
 			if (bo->req_id == req_id)
 				bo->nr_slice_xfer_done++;
 			else
@@ -1670,6 +1702,7 @@ read_fifo:
 			 */
 			dma_sync_sgtable_for_cpu(&qdev->pdev->dev, bo->sgt, bo->dir);
 			bo->nr_slice_xfer_done = 0;
+			hash_del(&bo->xfer_hash);
 			list_del_init(&bo->xfer_list);
 			bo->perf_stats.req_processed_ts = ktime_get_ns();
 			complete_all(&bo->xfer_done);
@@ -1978,6 +2011,7 @@ static void empty_xfer_list(struct qaic_device *qdev, struct dma_bridge_chan *db
 	spin_lock_irqsave(&dbc->xfer_lock, flags);
 	while (!list_empty(&dbc->xfer_list)) {
 		bo = list_first_entry(&dbc->xfer_list, typeof(*bo), xfer_list);
+		hash_del(&bo->xfer_hash);
 		list_del_init(&bo->xfer_list);
 		spin_unlock_irqrestore(&dbc->xfer_lock, flags);
 		bo->nr_slice_xfer_done = 0;
