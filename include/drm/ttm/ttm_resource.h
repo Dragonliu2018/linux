@@ -25,11 +25,12 @@
 #ifndef _TTM_RESOURCE_H_
 #define _TTM_RESOURCE_H_
 
-#include <linux/types.h>
+#include <linux/bitmap.h>
 #include <linux/list.h>
 #include <linux/mutex.h>
 #include <linux/iosys-map.h>
 #include <linux/dma-fence.h>
+#include <linux/types.h>
 
 #include <drm/ttm/ttm_caching.h>
 #include <drm/ttm/ttm_kmap_iter.h>
@@ -305,6 +306,8 @@ struct ttm_lru_bulk_move_pos {
 /**
  * struct ttm_lru_bulk_move
  * @pos: first/last lru entry for resources in the each domain/priority
+ * @active: bitmap of non-empty entries in @pos, protected by the TTM device's
+ * lru_lock
  * @cursor_list: The list of cursors currently traversing any of
  * the sublists of @pos. Protected by the ttm device's lru_lock.
  *
@@ -316,6 +319,7 @@ struct ttm_lru_bulk_move_pos {
  */
 struct ttm_lru_bulk_move {
 	struct ttm_lru_bulk_move_pos pos[TTM_NUM_MEM_TYPES][TTM_MAX_BO_PRIORITY];
+	DECLARE_BITMAP(active, TTM_NUM_MEM_TYPES * TTM_MAX_BO_PRIORITY);
 	struct list_head cursor_list;
 };
 

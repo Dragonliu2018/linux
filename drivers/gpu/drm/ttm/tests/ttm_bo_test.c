@@ -372,9 +372,14 @@ static void ttm_bo_unreserve_bulk(struct kunit *test)
 
 	pos = &lru_bulk_move.pos[mem_type][bo_priority];
 	KUNIT_ASSERT_PTR_EQ(test, res1, pos->last);
+	KUNIT_ASSERT_TRUE(test, test_bit(mem_type * TTM_MAX_BO_PRIORITY +
+					 bo_priority, lru_bulk_move.active));
 
 	ttm_resource_free(bo1, &res1);
 	ttm_resource_free(bo2, &res2);
+	KUNIT_ASSERT_TRUE(test, bitmap_empty(lru_bulk_move.active,
+					     TTM_NUM_MEM_TYPES *
+					     TTM_MAX_BO_PRIORITY));
 
 	dma_resv_fini(resv);
 }
@@ -532,6 +537,9 @@ static void ttm_bo_pin_unpin_resource(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, bo->pin_count, 1);
 	KUNIT_ASSERT_NULL(test, pos->first);
 	KUNIT_ASSERT_NULL(test, pos->last);
+	KUNIT_ASSERT_TRUE(test, bitmap_empty(lru_bulk_move.active,
+					     TTM_NUM_MEM_TYPES *
+					     TTM_MAX_BO_PRIORITY));
 
 	dma_resv_lock(bo->base.resv, NULL);
 	ttm_bo_unpin(bo);
@@ -539,8 +547,13 @@ static void ttm_bo_pin_unpin_resource(struct kunit *test)
 
 	KUNIT_ASSERT_PTR_EQ(test, res, pos->last);
 	KUNIT_ASSERT_EQ(test, bo->pin_count, 0);
+	KUNIT_ASSERT_TRUE(test, test_bit(mem_type * TTM_MAX_BO_PRIORITY +
+					 bo_priority, lru_bulk_move.active));
 
 	ttm_resource_free(bo, &res);
+	KUNIT_ASSERT_TRUE(test, bitmap_empty(lru_bulk_move.active,
+					     TTM_NUM_MEM_TYPES *
+					     TTM_MAX_BO_PRIORITY));
 }
 
 static void ttm_bo_multiple_pin_one_unpin(struct kunit *test)

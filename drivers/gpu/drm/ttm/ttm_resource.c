@@ -156,25 +156,24 @@ EXPORT_SYMBOL(ttm_lru_bulk_move_fini);
  */
 void ttm_lru_bulk_move_tail(struct ttm_lru_bulk_move *bulk)
 {
-	unsigned i, j;
+	unsigned long index;
 
 	ttm_bulk_move_adjust_cursors(bulk);
-	for (i = 0; i < TTM_NUM_MEM_TYPES; ++i) {
-		for (j = 0; j < TTM_MAX_BO_PRIORITY; ++j) {
-			struct ttm_lru_bulk_move_pos *pos = &bulk->pos[i][j];
-			struct ttm_resource_manager *man;
+	for_each_set_bit(index, bulk->active,
+			 TTM_NUM_MEM_TYPES * TTM_MAX_BO_PRIORITY) {
+		unsigned int mem_type = index / TTM_MAX_BO_PRIORITY;
+		unsigned int priority = index % TTM_MAX_BO_PRIORITY;
+		struct ttm_lru_bulk_move_pos *pos;
+		struct ttm_resource_manager *man;
 
-			if (!pos->first)
-				continue;
+		pos = &bulk->pos[mem_type][priority];
+		lockdep_assert_held(&pos->first->bo->bdev->lru_lock);
+		dma_resv_assert_held(pos->first->bo->base.resv);
+		dma_resv_assert_held(pos->last->bo->base.resv);
 
-			lockdep_assert_held(&pos->first->bo->bdev->lru_lock);
-			dma_resv_assert_held(pos->first->bo->base.resv);
-			dma_resv_assert_held(pos->last->bo->base.resv);
-
-			man = ttm_manager_type(pos->first->bo->bdev, i);
-			list_bulk_move_tail(&man->lru[j], &pos->first->lru.link,
-					    &pos->last->lru.link);
-		}
+		man = ttm_manager_type(pos->first->bo->bdev, mem_type);
+		list_bulk_move_tail(&man->lru[priority], &pos->first->lru.link,
+				    &pos->last->lru.link);
 	}
 }
 EXPORT_SYMBOL(ttm_lru_bulk_move_tail);
@@ -231,6 +230,8 @@ static void ttm_lru_bulk_move_add(struct ttm_lru_bulk_move *bulk,
 	if (!pos->first) {
 		pos->first = res;
 		pos->last = res;
+		__set_bit(res->mem_type * TTM_MAX_BO_PRIORITY +
+			  res->bo->priority, bulk->active);
 	} else {
 		WARN_ON(pos->first->bo->base.resv != res->bo->base.resv);
 		ttm_lru_bulk_move_pos_tail(pos, res);
@@ -247,6 +248,8 @@ static void ttm_lru_bulk_move_del(struct ttm_lru_bulk_move *bulk,
 		     (pos->first == res && pos->last == res))) {
 		pos->first = NULL;
 		pos->last = NULL;
+		__clear_bit(res->mem_type * TTM_MAX_BO_PRIORITY +
+			    res->bo->priority, bulk->active);
 	} else if (pos->first == res) {
 		pos->first = ttm_lru_next_res(res);
 	} else if (pos->last == res) {
