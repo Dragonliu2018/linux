@@ -826,29 +826,34 @@ static unsigned long __iova_rcache_get(struct iova_rcache *rcache,
 {
 	struct iova_cpu_rcache *cpu_rcache;
 	unsigned long iova_pfn = 0;
-	bool has_pfn = false;
 	unsigned long flags;
 
 	cpu_rcache = raw_cpu_ptr(rcache->cpu_rcaches);
 	spin_lock_irqsave(&cpu_rcache->lock, flags);
 
-	if (cpu_rcache->loaded && !iova_magazine_empty(cpu_rcache->loaded)) {
-		has_pfn = true;
-	} else if (cpu_rcache->prev && !iova_magazine_empty(cpu_rcache->prev)) {
-		swap(cpu_rcache->prev, cpu_rcache->loaded);
-		has_pfn = true;
-	} else {
+	if (cpu_rcache->loaded && !iova_magazine_empty(cpu_rcache->loaded))
+		iova_pfn = iova_magazine_pop(cpu_rcache->loaded, limit_pfn);
+
+	/* The loaded magazine may contain only ranges above the DMA limit. */
+	if (!iova_pfn && cpu_rcache->prev &&
+	    !iova_magazine_empty(cpu_rcache->prev)) {
+		iova_pfn = iova_magazine_pop(cpu_rcache->prev, limit_pfn);
+		if (iova_pfn)
+			swap(cpu_rcache->prev, cpu_rcache->loaded);
+	}
+
+	if (!iova_pfn &&
+	    (!cpu_rcache->loaded || iova_magazine_empty(cpu_rcache->loaded)) &&
+	    (!cpu_rcache->prev || iova_magazine_empty(cpu_rcache->prev))) {
 		spin_lock(&rcache->lock);
 		if (rcache->depot) {
 			iova_magazine_free(cpu_rcache->loaded);
 			cpu_rcache->loaded = iova_depot_pop(rcache);
-			has_pfn = true;
+			iova_pfn = iova_magazine_pop(cpu_rcache->loaded,
+						     limit_pfn);
 		}
 		spin_unlock(&rcache->lock);
 	}
-
-	if (has_pfn)
-		iova_pfn = iova_magazine_pop(cpu_rcache->loaded, limit_pfn);
 
 	spin_unlock_irqrestore(&cpu_rcache->lock, flags);
 
