@@ -1787,7 +1787,7 @@ int drm_gpusvm_get_pages(struct drm_gpusvm *gpusvm,
 		jiffies + msecs_to_jiffies(HMM_RANGE_DEFAULT_TIMEOUT);
 	unsigned long remaining;
 	unsigned long npages = npages_in_range(pages_start, pages_end);
-	unsigned long *pfns;
+	unsigned long *pfns = NULL;
 	int err = 0;
 	enum dma_data_direction dma_dir = ctx->read_only ? DMA_TO_DEVICE :
 							   DMA_BIDIRECTIONAL;
@@ -1810,8 +1810,10 @@ int drm_gpusvm_get_pages(struct drm_gpusvm *gpusvm,
 retry:
 	remaining = timeout - jiffies;
 
-	if (time_after_eq(jiffies, timeout))
-		return -EBUSY;
+	if (time_after_eq(jiffies, timeout)) {
+		err = -EBUSY;
+		goto err_free;
+	}
 
 	hmm_range.notifier_seq = mmu_interval_read_begin(notifier);
 
@@ -1830,9 +1832,12 @@ retry:
 			goto set_seqno;
 	}
 
-	pfns = kvmalloc_objs(*pfns, npages);
-	if (!pfns)
-		return -ENOMEM;
+	/* Keep the potentially large array across notifier and DMA retries. */
+	if (!pfns) {
+		pfns = kvmalloc_objs(*pfns, npages);
+		if (!pfns)
+			return -ENOMEM;
+	}
 
 	if (!mmget_not_zero(mm)) {
 		err = -EFAULT;
@@ -1877,7 +1882,6 @@ retry:
 
 	if (mmu_interval_read_retry(notifier, hmm_range.notifier_seq)) {
 		drm_gpusvm_notifier_unlock(gpusvm);
-		kvfree(pfns);
 		goto retry;
 	}
 
@@ -1906,17 +1910,17 @@ retry:
 	}
 
 	drm_gpusvm_notifier_unlock(gpusvm);
-	kvfree(pfns);
 set_seqno:
+	kvfree(pfns);
 	for (p = 0; p < num_pages; ++p)
 		svm_pages[p].notifier_seq = hmm_range.notifier_seq;
 
 	return 0;
 
 err_free:
-	kvfree(pfns);
 	if (err == -EAGAIN)
 		goto retry;
+	kvfree(pfns);
 	return err;
 }
 EXPORT_SYMBOL_GPL(drm_gpusvm_get_pages);
