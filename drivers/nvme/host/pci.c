@@ -1787,6 +1787,7 @@ static inline struct blk_mq_tags *nvme_queue_tagset(struct nvme_queue *nvmeq)
 }
 
 static inline void nvme_handle_cqe(struct nvme_queue *nvmeq,
+				   struct blk_mq_tags *tags,
 				   struct io_comp_batch *iob, u16 idx)
 {
 	struct nvme_completion *cqe = &nvmeq->cqes[idx];
@@ -1805,7 +1806,7 @@ static inline void nvme_handle_cqe(struct nvme_queue *nvmeq,
 		return;
 	}
 
-	req = nvme_find_rq(nvme_queue_tagset(nvmeq), command_id);
+	req = nvme_find_rq(tags, command_id);
 	if (unlikely(!req)) {
 		dev_warn_ratelimited(nvmeq->dev->ctrl.device,
 				     "invalid id %d completed on queue %d\n",
@@ -1841,16 +1842,20 @@ static inline void nvme_update_cq_head(struct nvme_queue *nvmeq)
 static inline bool nvme_poll_cq(struct nvme_queue *nvmeq,
 			        struct io_comp_batch *iob)
 {
+	struct blk_mq_tags *tags;
 	bool found = false;
 
 	while (nvme_cqe_pending(nvmeq)) {
-		found = true;
+		if (!found) {
+			found = true;
+			tags = nvme_queue_tagset(nvmeq);
+		}
 		/*
 		 * load-load control dependency between phase and the rest of
 		 * the cqe requires a full read memory barrier
 		 */
 		dma_rmb();
-		nvme_handle_cqe(nvmeq, iob, nvmeq->cq_head);
+		nvme_handle_cqe(nvmeq, tags, iob, nvmeq->cq_head);
 		nvme_update_cq_head(nvmeq);
 	}
 
