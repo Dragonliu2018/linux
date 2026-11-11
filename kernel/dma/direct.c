@@ -523,6 +523,7 @@ void dma_direct_sync_sg_for_device(struct device *dev,
 		struct scatterlist *sgl, int nents, enum dma_data_direction dir)
 {
 	struct scatterlist *sg;
+	bool coherent = dev_is_dma_coherent(dev);
 	int i;
 
 	for_each_sg(sgl, sg, nents, i) {
@@ -530,11 +531,11 @@ void dma_direct_sync_sg_for_device(struct device *dev,
 
 		swiotlb_sync_single_for_device(dev, paddr, sg->length, dir);
 
-		if (!dev_is_dma_coherent(dev))
+		if (!coherent)
 			arch_sync_dma_for_device(paddr, sg->length,
 					dir);
 	}
-	if (!dev_is_dma_coherent(dev))
+	if (!coherent)
 		arch_sync_dma_flush();
 }
 #endif
@@ -546,18 +547,19 @@ void dma_direct_sync_sg_for_cpu(struct device *dev,
 		struct scatterlist *sgl, int nents, enum dma_data_direction dir)
 {
 	struct scatterlist *sg;
+	bool coherent = dev_is_dma_coherent(dev);
 	int i;
 
 	for_each_sg(sgl, sg, nents, i) {
 		phys_addr_t paddr = dma_to_phys(dev, sg_dma_address(sg));
 
-		if (!dev_is_dma_coherent(dev))
+		if (!coherent)
 			arch_sync_dma_for_cpu(paddr, sg->length, dir);
 
 		swiotlb_sync_single_for_cpu(dev, paddr, sg->length, dir);
 	}
 
-	if (!dev_is_dma_coherent(dev)) {
+	if (!coherent) {
 		arch_sync_dma_flush();
 		arch_sync_dma_for_cpu_all();
 	}
@@ -571,6 +573,9 @@ void dma_direct_unmap_sg(struct device *dev, struct scatterlist *sgl,
 		int nents, enum dma_data_direction dir, unsigned long attrs)
 {
 	struct scatterlist *sg;
+	bool sync = !dev_is_dma_coherent(dev) &&
+		!(attrs & (DMA_ATTR_SKIP_CPU_SYNC | DMA_ATTR_MMIO |
+			   DMA_ATTR_REQUIRE_COHERENT));
 	int i;
 	bool need_sync = false;
 
@@ -578,12 +583,12 @@ void dma_direct_unmap_sg(struct device *dev, struct scatterlist *sgl,
 		if (sg_dma_is_bus_address(sg)) {
 			sg_dma_unmark_bus_address(sg);
 		} else {
-			need_sync = true;
+			need_sync |= sync;
 			dma_direct_unmap_phys(dev, sg->dma_address,
 					      sg_dma_len(sg), dir, attrs, false);
 		}
 	}
-	if (need_sync && !dev_is_dma_coherent(dev))
+	if (need_sync)
 		arch_sync_dma_flush();
 }
 #endif
@@ -593,6 +598,8 @@ int dma_direct_map_sg(struct device *dev, struct scatterlist *sgl, int nents,
 {
 	struct pci_p2pdma_map_state p2pdma_state = {};
 	struct scatterlist *sg;
+	bool sync = !dev_is_dma_coherent(dev) &&
+		!(attrs & (DMA_ATTR_SKIP_CPU_SYNC | DMA_ATTR_MMIO));
 	int i, ret;
 	bool need_sync = false;
 
@@ -606,7 +613,7 @@ int dma_direct_map_sg(struct device *dev, struct scatterlist *sgl, int nents,
 			 */
 			fallthrough;
 		case PCI_P2PDMA_MAP_NONE:
-			need_sync = true;
+			need_sync |= sync;
 			sg->dma_address = dma_direct_map_phys(dev, sg_phys(sg),
 					sg->length, dir, attrs, false);
 			if (sg->dma_address == DMA_MAPPING_ERROR) {
@@ -626,11 +633,14 @@ int dma_direct_map_sg(struct device *dev, struct scatterlist *sgl, int nents,
 		sg_dma_len(sg) = sg->length;
 	}
 
-	if (need_sync && !dev_is_dma_coherent(dev))
+	if (need_sync)
 		arch_sync_dma_flush();
 	return nents;
 
 out_unmap:
+	/* Complete cache maintenance already issued for earlier entries. */
+	if (need_sync)
+		arch_sync_dma_flush();
 	dma_direct_unmap_sg(dev, sgl, i, dir, attrs | DMA_ATTR_SKIP_CPU_SYNC);
 	return ret;
 }
