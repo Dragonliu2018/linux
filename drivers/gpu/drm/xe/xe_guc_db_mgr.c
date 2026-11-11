@@ -51,22 +51,21 @@ static void dbm_print_locked(struct xe_guc_db_mgr *dbm, struct drm_printer *p, i
 static void __fini_dbm(struct drm_device *drm, void *arg)
 {
 	struct xe_guc_db_mgr *dbm = arg;
-	unsigned int weight;
 
 	mutex_lock(dbm_mutex(dbm));
 
-	weight = bitmap_weight(dbm->bitmap, dbm->count);
-	if (weight) {
+	if (dbm->used) {
 		struct drm_printer p = xe_gt_info_printer(dbm_to_gt(dbm));
 
 		xe_gt_err(dbm_to_gt(dbm), "GuC doorbells manager unclean (%u/%u)\n",
-			  weight, dbm->count);
+			  dbm->used, dbm->count);
 		dbm_print_locked(dbm, &p, 1);
 	}
 
 	bitmap_free(dbm->bitmap);
 	dbm->bitmap = NULL;
 	dbm->count = 0;
+	dbm->used = 0;
 
 	mutex_unlock(dbm_mutex(dbm));
 }
@@ -92,6 +91,7 @@ int xe_guc_db_mgr_init(struct xe_guc_db_mgr *dbm, unsigned int count)
 		count = GUC_NUM_DOORBELLS;
 
 	dbm_assert(dbm, !dbm->bitmap);
+	dbm_assert(dbm, !dbm->used);
 	dbm_assert(dbm, count <= GUC_NUM_DOORBELLS);
 
 	if (!count)
@@ -114,28 +114,26 @@ done:
 static int dbm_reserve_chunk_locked(struct xe_guc_db_mgr *dbm,
 				    unsigned int count, unsigned int spare)
 {
-	unsigned int used;
 	int index;
 
 	dbm_assert(dbm, count);
 	dbm_assert(dbm, count <= GUC_NUM_DOORBELLS);
 	dbm_assert(dbm, dbm->count <= GUC_NUM_DOORBELLS);
+	dbm_assert(dbm, dbm->used <= dbm->count);
 	lockdep_assert_held(dbm_mutex(dbm));
 
 	if (!dbm->count)
 		return -ENODATA;
 
-	if (spare) {
-		used = bitmap_weight(dbm->bitmap, dbm->count);
-		if (used + count + spare > dbm->count)
-			return -EDQUOT;
-	}
+	if (spare && dbm->used + count + spare > dbm->count)
+		return -EDQUOT;
 
 	index = bitmap_find_next_zero_area(dbm->bitmap, dbm->count, 0, count, 0);
 	if (index >= dbm->count)
 		return -ENOSPC;
 
 	bitmap_set(dbm->bitmap, index, count);
+	dbm->used += count;
 
 	return index;
 }
@@ -145,6 +143,7 @@ static void dbm_release_chunk_locked(struct xe_guc_db_mgr *dbm,
 {
 	dbm_assert(dbm, count);
 	dbm_assert(dbm, count <= GUC_NUM_DOORBELLS);
+	dbm_assert(dbm, count <= dbm->used);
 	dbm_assert(dbm, dbm->count);
 	dbm_assert(dbm, dbm->count <= GUC_NUM_DOORBELLS);
 	lockdep_assert_held(dbm_mutex(dbm));
@@ -156,6 +155,7 @@ static void dbm_release_chunk_locked(struct xe_guc_db_mgr *dbm,
 			dbm_assert(dbm, test_bit(start + n, dbm->bitmap));
 	}
 	bitmap_clear(dbm->bitmap, start, count);
+	dbm->used -= count;
 }
 
 /**

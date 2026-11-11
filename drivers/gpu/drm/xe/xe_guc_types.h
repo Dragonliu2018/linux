@@ -29,6 +29,8 @@
 struct xe_guc_db_mgr {
 	/** @count: number of doorbells to manage */
 	unsigned int count;
+	/** @used: number of doorbells currently in use */
+	unsigned int used;
 	/** @bitmap: bitmap to track allocated doorbells */
 	unsigned long *bitmap;
 };

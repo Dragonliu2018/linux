@@ -26,6 +26,7 @@ static void test_empty(struct kunit *test)
 
 	KUNIT_ASSERT_EQ(test, xe_guc_db_mgr_init(dbm, 0), 0);
 	KUNIT_ASSERT_EQ(test, dbm->count, 0);
+	KUNIT_ASSERT_EQ(test, dbm->used, 0);
 
 	mutex_lock(dbm_mutex(dbm));
 	KUNIT_EXPECT_LT(test, xe_guc_db_mgr_reserve_id_locked(dbm), 0);
@@ -72,11 +73,13 @@ static void test_size(struct kunit *test)
 		KUNIT_EXPECT_LT(test, id, dbm->count);
 	}
 	KUNIT_EXPECT_LT(test, xe_guc_db_mgr_reserve_id_locked(dbm), 0);
+	KUNIT_EXPECT_EQ(test, dbm->used, *p);
 	mutex_unlock(dbm_mutex(dbm));
 
 	mutex_lock(dbm_mutex(dbm));
 	for (n = 0; n < *p; n++)
 		xe_guc_db_mgr_release_id_locked(dbm, n);
+	KUNIT_EXPECT_EQ(test, dbm->used, 0);
 	mutex_unlock(dbm_mutex(dbm));
 }
 
@@ -162,7 +165,9 @@ static void test_range_compact(struct kunit *test)
 	for (n = 1; n < dbm->count / *p; n++)
 		KUNIT_ASSERT_GE(test, xe_guc_db_mgr_reserve_range(dbm, *p, 0), 0);
 	KUNIT_ASSERT_LT(test, xe_guc_db_mgr_reserve_range(dbm, 1, 0), 0);
+	KUNIT_EXPECT_EQ(test, dbm->used, dbm->count);
 	xe_guc_db_mgr_release_range(dbm, 0, dbm->count);
+	KUNIT_EXPECT_EQ(test, dbm->used, 0);
 }
 
 static void test_range_spare(struct kunit *test)
@@ -177,8 +182,11 @@ static void test_range_spare(struct kunit *test)
 	KUNIT_ASSERT_LT(test, xe_guc_db_mgr_reserve_range(dbm, *p, dbm->count), 0);
 	KUNIT_ASSERT_LT(test, xe_guc_db_mgr_reserve_range(dbm, *p, dbm->count - *p + 1), 0);
 	KUNIT_ASSERT_EQ(test, id = xe_guc_db_mgr_reserve_range(dbm, *p, dbm->count - *p), 0);
+	KUNIT_EXPECT_EQ(test, dbm->used, *p);
 	KUNIT_ASSERT_LT(test, xe_guc_db_mgr_reserve_range(dbm, 1, dbm->count - *p), 0);
+	KUNIT_EXPECT_EQ(test, dbm->used, *p);
 	xe_guc_db_mgr_release_range(dbm, id, *p);
+	KUNIT_EXPECT_EQ(test, dbm->used, 0);
 }
 
 static struct kunit_case guc_dbm_test_cases[] = {
