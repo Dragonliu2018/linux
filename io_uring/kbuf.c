@@ -35,15 +35,18 @@ struct io_provide_buf {
 
 static bool io_kbuf_inc_commit(struct io_buffer_list *bl, int len)
 {
+	__u16 head;
+
 	/* No data consumed, return false early to avoid consuming the buffer */
 	if (!len)
 		return false;
+	head = bl->head;
 
 	while (len) {
 		struct io_uring_buf *buf;
 		u32 buf_len, this_len;
 
-		buf = io_ring_head_to_buf(bl->buf_ring, bl->head, bl->mask);
+		buf = io_ring_head_to_buf(bl->buf_ring, head, bl->mask);
 		buf_len = READ_ONCE(buf->len);
 		this_len = min_t(u32, len, buf_len);
 		buf_len -= this_len;
@@ -51,12 +54,15 @@ static bool io_kbuf_inc_commit(struct io_buffer_list *bl, int len)
 		if (buf_len > bl->min_left_sub_one || !this_len) {
 			WRITE_ONCE(buf->addr, READ_ONCE(buf->addr) + this_len);
 			WRITE_ONCE(buf->len, buf_len);
+			if (head != bl->head)
+				bl->head = head;
 			return false;
 		}
 		WRITE_ONCE(buf->len, 0);
-		bl->head++;
+		head++;
 		len -= this_len;
 	}
+	bl->head = head;
 	return true;
 }
 
