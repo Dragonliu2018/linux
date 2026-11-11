@@ -575,10 +575,9 @@ static unsigned long migrate_device_unmap(unsigned long *src_pfns,
 	struct folio *fault_folio = fault_page ?
 		page_folio(fault_page) : NULL;
 	unsigned long i, restore = 0;
+	bool lru_drained = false;
 	bool allow_drain = true;
 	unsigned long unmapped = 0;
-
-	lru_add_drain();
 
 	for (i = 0; i < npages; ) {
 		struct page *page = migrate_pfn_to_page(src_pfns[i]);
@@ -600,6 +599,11 @@ static unsigned long migrate_device_unmap(unsigned long *src_pfns,
 
 		/* ZONE_DEVICE folios are not on LRU */
 		if (!folio_is_zone_device(folio)) {
+			if (!lru_drained) {
+				lru_add_drain();
+				lru_drained = true;
+			}
+
 			if (!folio_test_lru(folio) && allow_drain) {
 				/* Drain CPU's lru cache */
 				lru_add_drain_all();
