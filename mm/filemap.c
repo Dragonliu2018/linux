@@ -2853,6 +2853,7 @@ ssize_t filemap_read(struct kiocb *iocb, struct iov_iter *iter,
 		error = filemap_get_pages(iocb, iter->count, &fbatch, false);
 		if (error < 0)
 			break;
+		i = 0;
 
 		/*
 		 * i_size must be checked after we know the pages are Uptodate.
@@ -2881,7 +2882,7 @@ ssize_t filemap_read(struct kiocb *iocb, struct iov_iter *iter,
 				    fbatch.folios[0]))
 			folio_mark_accessed(fbatch.folios[0]);
 
-		for (i = 0; i < folio_batch_count(&fbatch); i++) {
+		for (; i < folio_batch_count(&fbatch); i++) {
 			struct folio *folio = fbatch.folios[i];
 			size_t fsize = folio_size(folio);
 			size_t offset = iocb->ki_pos & (fsize - 1);
@@ -2906,14 +2907,17 @@ ssize_t filemap_read(struct kiocb *iocb, struct iov_iter *iter,
 			already_read += copied;
 			iocb->ki_pos += copied;
 			last_pos = iocb->ki_pos;
+			filemap_end_dropbehind_read(folio);
+			folio_put(folio);
 
 			if (copied < bytes) {
 				error = -EFAULT;
-				break;
+				i++;
+				goto put_folios;
 			}
 		}
 put_folios:
-		for (i = 0; i < folio_batch_count(&fbatch); i++) {
+		for (; i < folio_batch_count(&fbatch); i++) {
 			struct folio *folio = fbatch.folios[i];
 
 			filemap_end_dropbehind_read(folio);
