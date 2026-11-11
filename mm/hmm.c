@@ -152,6 +152,15 @@ hmm_range_need_fault(const struct hmm_vma_walk *hmm_vma_walk,
 	      HMM_PFN_REQ_FAULT))
 		return 0;
 
+	/*
+	 * With no per-page request flags, every PFN has the same fault
+	 * requirements.  This is the common range-prefault mode and avoids
+	 * scanning the entire PFN array for large mappings.
+	 */
+	if (!(range->pfn_flags_mask &
+	      (HMM_PFN_REQ_FAULT | HMM_PFN_REQ_WRITE)))
+		return hmm_pte_need_fault(hmm_vma_walk, 0, cpu_flags);
+
 	for (i = 0; i < npages; ++i) {
 		required_fault |= hmm_pte_need_fault(hmm_vma_walk, hmm_pfns[i],
 						     cpu_flags);
