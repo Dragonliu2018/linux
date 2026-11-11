@@ -24,7 +24,7 @@
 struct pci_p2pdma {
 	struct gen_pool *pool;
 	bool p2pmem_published;
-	struct xarray map_types;
+	struct xarray map_cache;
 	struct p2pdma_provider mem[PCI_STD_NUM_BARS];
 };
 
@@ -238,7 +238,7 @@ static void pci_p2pdma_release(void *data)
 	/* Flush and disable pci_alloc_p2p_mem() */
 	RCU_INIT_POINTER(pdev->p2pdma, NULL);
 	synchronize_rcu();
-	xa_destroy(&p2pdma->map_types);
+	xa_destroy(&p2pdma->map_cache);
 
 	if (!p2pdma->pool)
 		return;
@@ -272,7 +272,7 @@ int pcim_p2pdma_init(struct pci_dev *pdev)
 	if (!p2p)
 		return -ENOMEM;
 
-	xa_init(&p2p->map_types);
+	xa_init(&p2p->map_cache);
 	/*
 	 * Iterate over all standard PCI BARs and record only those that
 	 * correspond to MMIO regions. Skip non-memory resources (e.g. I/O
@@ -674,9 +674,39 @@ static bool host_bridge_whitelist(struct pci_dev *a, struct pci_dev *b,
 	return false;
 }
 
-static unsigned long map_types_idx(struct pci_dev *client)
+static unsigned long map_cache_idx(struct pci_dev *client)
 {
 	return (pci_domain_nr(client->bus) << 16) | pci_dev_id(client);
+}
+
+#define P2PDMA_MAP_TYPE_BITS	3
+#define P2PDMA_MAP_TYPE_MASK	(BIT(P2PDMA_MAP_TYPE_BITS) - 1)
+static_assert(PCI_P2PDMA_MAP_THRU_HOST_BRIDGE <= P2PDMA_MAP_TYPE_MASK);
+
+static unsigned long map_cache_encode(enum pci_p2pdma_map_type type, int dist)
+{
+	return ((unsigned long)dist << P2PDMA_MAP_TYPE_BITS) | type;
+}
+
+static bool map_cache_lookup(struct pci_dev *provider, struct pci_dev *client,
+			     enum pci_p2pdma_map_type *type, int *dist)
+{
+	struct pci_p2pdma *p2pdma;
+	unsigned long value = 0;
+
+	rcu_read_lock();
+	p2pdma = rcu_dereference(provider->p2pdma);
+	if (p2pdma)
+		value = xa_to_value(xa_load(&p2pdma->map_cache,
+					    map_cache_idx(client)));
+	rcu_read_unlock();
+
+	if (!value)
+		return false;
+
+	*type = value & P2PDMA_MAP_TYPE_MASK;
+	*dist = value >> P2PDMA_MAP_TYPE_BITS;
+	return true;
 }
 
 /*
@@ -804,8 +834,9 @@ done:
 	rcu_read_lock();
 	p2pdma = rcu_dereference(provider->p2pdma);
 	if (p2pdma)
-		xa_store(&p2pdma->map_types, map_types_idx(client),
-			 xa_mk_value(map_type), GFP_ATOMIC);
+		xa_store(&p2pdma->map_cache, map_cache_idx(client),
+			 xa_mk_value(map_cache_encode(map_type, *dist)),
+			 GFP_ATOMIC);
 	rcu_read_unlock();
 	return map_type;
 }
@@ -848,8 +879,10 @@ int pci_p2pdma_distance_many(struct pci_dev *provider, struct device **clients,
 			return -1;
 		}
 
-		map = calc_map_type_and_dist(provider, pci_client, &distance,
-					     verbose);
+		if (verbose ||
+		    !map_cache_lookup(provider, pci_client, &map, &distance))
+			map = calc_map_type_and_dist(provider, pci_client,
+						     &distance, verbose);
 
 		pci_dev_put(pci_client);
 
@@ -1126,10 +1159,9 @@ EXPORT_SYMBOL_GPL(pci_p2pmem_publish);
 enum pci_p2pdma_map_type pci_p2pdma_map_type(struct p2pdma_provider *provider,
 					     struct device *dev)
 {
-	enum pci_p2pdma_map_type type = PCI_P2PDMA_MAP_NOT_SUPPORTED;
 	struct pci_dev *pdev = to_pci_dev(provider->owner);
+	enum pci_p2pdma_map_type type;
 	struct pci_dev *client;
-	struct pci_p2pdma *p2pdma;
 	int dist;
 
 	if (!pdev->p2pdma)
@@ -1140,15 +1172,7 @@ enum pci_p2pdma_map_type pci_p2pdma_map_type(struct p2pdma_provider *provider,
 
 	client = to_pci_dev(dev);
 
-	rcu_read_lock();
-	p2pdma = rcu_dereference(pdev->p2pdma);
-
-	if (p2pdma)
-		type = xa_to_value(xa_load(&p2pdma->map_types,
-					   map_types_idx(client)));
-	rcu_read_unlock();
-
-	if (type == PCI_P2PDMA_MAP_UNKNOWN)
+	if (!map_cache_lookup(pdev, client, &type, &dist))
 		return calc_map_type_and_dist(pdev, client, &dist, true);
 
 	return type;
